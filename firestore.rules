@@ -1,0 +1,538 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Authentication & Validation Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[A-Za-z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdminClaim() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin'
+      );
+    }
+
+    function isAdmin() {
+      return isAdminClaim() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isTechnician() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'technician';
+    }
+
+    function isAssignedTechnician(data) {
+      return ('assignedTechnicianId' in data) &&
+        data.assignedTechnicianId is string &&
+        data.assignedTechnicianId.size() > 0 &&
+        data.assignedTechnicianId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Users Collection: /users/{userId}
+    // Private customer & technician profiles; admins can list/approve technicians
+    // -------------------------------------------------------------------------
+    function isValidUserProfileFields(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 150)) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.authMode == 'firebase-auth' &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64 &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 100)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 500)) &&
+        (!('workingArea' in data) || (data.workingArea is string && data.workingArea.size() <= 300)) &&
+        (!('primarySkill' in data) || (data.primarySkill is string && data.primarySkill.size() <= 150)) &&
+        (!('specialization' in data) || (data.specialization is string && data.specialization.size() <= 150)) &&
+        (!('categoryIds' in data) || (data.categoryIds is list && data.categoryIds.size() <= 15)) &&
+        (!('skills' in data) || (data.skills is list && data.skills.size() <= 30)) &&
+        (!('experienceYears' in data) || (data.experienceYears is number && data.experienceYears >= 0 && data.experienceYears <= 80)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 2000)) &&
+        (!('startingPricePkr' in data) || (data.startingPricePkr is number && data.startingPricePkr >= 0 && data.startingPricePkr <= 1000000)) &&
+        (!('isAvailable' in data) || data.isAvailable is bool) &&
+        (!('workingDays' in data) || (data.workingDays is string && data.workingDays.size() <= 100)) &&
+        (!('workingHoursStart' in data) || (data.workingHoursStart is string && data.workingHoursStart.size() <= 40)) &&
+        (!('workingHoursEnd' in data) || (data.workingHoursEnd is string && data.workingHoursEnd.size() <= 40)) &&
+        (!('profileCompleted' in data) || data.profileCompleted is bool);
+    }
+
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll(['id', 'name', 'email', 'authMode', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id',
+          'name',
+          'fullName',
+          'phone',
+          'email',
+          'city',
+          'address',
+          'workingArea',
+          'authMode',
+          'role',
+          'primarySkill',
+          'specialization',
+          'categoryIds',
+          'skills',
+          'experienceYears',
+          'bio',
+          'startingPricePkr',
+          'isAvailable',
+          'workingDays',
+          'workingHoursStart',
+          'workingHoursEnd',
+          'profileCompleted',
+          'approvalStatus',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == userId &&
+        data.id == request.auth.uid &&
+        isValidUserProfileFields(data) &&
+        // Public registration can NEVER assign 'admin' role
+        (!('role' in data) || data.role in ['customer', 'technician']) &&
+        // Technicians cannot self-approve on account creation
+        (!('approvalStatus' in data) || data.approvalStatus == 'Pending Approval');
+    }
+
+    function isValidUserSelfUpdate(data, prev, userId) {
+      return data.keys().hasAll(['id', 'name', 'email', 'authMode', 'updatedAt']) &&
+        data.id == userId &&
+        data.id == prev.id &&
+        data.id == request.auth.uid &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'id',
+          'name',
+          'fullName',
+          'phone',
+          'email',
+          'city',
+          'address',
+          'workingArea',
+          'authMode',
+          'role',
+          'primarySkill',
+          'specialization',
+          'categoryIds',
+          'skills',
+          'experienceYears',
+          'bio',
+          'startingPricePkr',
+          'isAvailable',
+          'workingDays',
+          'workingHoursStart',
+          'workingHoursEnd',
+          'profileCompleted',
+          'approvalStatus',
+          'updatedAt'
+        ]) &&
+        // Role integrity: never escalate to 'admin' and never flip an already-set role
+        (
+          !('role' in prev)
+            ? (!('role' in data) || data.role in ['customer', 'technician'])
+            : (!('role' in data.diff(prev).affectedKeys()) && data.role == prev.role)
+        ) &&
+        // Approval integrity: technicians can NEVER modify their own approvalStatus or approvalNote
+        !('approvalNote' in data.diff(prev).affectedKeys()) &&
+        (
+          !('approvalStatus' in prev)
+            ? (!('approvalStatus' in data) || data.approvalStatus == 'Pending Approval')
+            : (!('approvalStatus' in data.diff(prev).affectedKeys()) && data.approvalStatus == prev.approvalStatus)
+        ) &&
+        // Suspended or rejected technicians cannot re-enable availability themselves
+        (!('isAvailable' in data) || !('approvalStatus' in prev) || !(prev.approvalStatus in ['Suspended', 'Rejected']) || data.isAvailable == false) &&
+        isValidUserProfileFields(data);
+    }
+
+    function isValidAdminTechnicianUpdate(data, prev, userId) {
+      return data.id == userId &&
+        prev.role == 'technician' &&
+        data.role == prev.role &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'approvalStatus',
+          'isAvailable',
+          'approvalNote',
+          'updatedAt'
+        ]) &&
+        data.approvalStatus in ['Pending Approval', 'Approved', 'Rejected', 'Suspended'] &&
+        data.isAvailable is bool &&
+        (!('approvalNote' in data) || (data.approvalNote is string && data.approvalNote.size() <= 500)) &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && isOwner(userId) && isValidUserCreate(incoming(), userId);
+      allow update: if isSignedIn() && isValidId(userId) && (
+        (isOwner(userId) && isValidUserSelfUpdate(incoming(), existing(), userId)) ||
+        (isAdmin() && isValidAdminTechnicianUpdate(incoming(), existing(), userId))
+      );
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Bookings Collection: /bookings/{bookingId}
+    // Supports multiple independent service bookings per authenticated customer.
+    // Customers can only create/read/manage bookings under their own Firebase UID.
+    // -------------------------------------------------------------------------
+    function isValidBookingCreate(data, bookingId) {
+      return data.keys().hasAll([
+          'id',
+          'customerId',
+          'serviceId',
+          'serviceTitle',
+          'categoryId',
+          'categoryName',
+          'customerName',
+          'customerPhone',
+          'customerEmail',
+          'city',
+          'serviceAddress',
+          'bookingDate',
+          'timeSlot',
+          'problemDescription',
+          'technicianPreference',
+          'estimatedPricePkr',
+          'estimatedDuration',
+          'paymentMethod',
+          'status',
+          'statusHistory',
+          'source',
+          'storageMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'customerId',
+          'serviceId',
+          'serviceTitle',
+          'categoryId',
+          'categoryName',
+          'serviceImageUrl',
+          'services',
+          'customerName',
+          'customerPhone',
+          'customerEmail',
+          'city',
+          'serviceAddress',
+          'bookingDate',
+          'timeSlot',
+          'problemDescription',
+          'problemPhotoDataUrl',
+          'problemPhotoName',
+          'technicianPreference',
+          'assignedTechnicianId',
+          'assignedTechnicianName',
+          'assignedTechnicianSpecialization',
+          'assignedTechnicianAvatarUrl',
+          'estimatedPricePkr',
+          'estimatedDuration',
+          'paymentMethod',
+          'paymentStatus',
+          'paymentProvider',
+          'paymentCurrency',
+          'status',
+          'statusHistory',
+          'source',
+          'storageMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == bookingId &&
+        data.customerId is string &&
+        data.customerId == request.auth.uid &&
+        data.serviceId is string && data.serviceId.size() >= 1 && data.serviceId.size() <= 128 &&
+        data.serviceTitle is string && data.serviceTitle.size() >= 1 && data.serviceTitle.size() <= 200 &&
+        data.categoryId is string && data.categoryId.size() >= 1 && data.categoryId.size() <= 80 &&
+        data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 120 &&
+        (!('services' in data) || (data.services is list && data.services.size() >= 1 && data.services.size() <= 20)) &&
+        data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 150 &&
+        data.customerPhone is string && data.customerPhone.size() >= 6 && data.customerPhone.size() <= 40 &&
+        data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 200 &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 100 &&
+        data.serviceAddress is string && data.serviceAddress.size() >= 5 && data.serviceAddress.size() <= 500 &&
+        data.bookingDate is string && data.bookingDate.size() >= 8 && data.bookingDate.size() <= 32 &&
+        data.timeSlot is string && data.timeSlot.size() >= 3 && data.timeSlot.size() <= 100 &&
+        data.problemDescription is string && data.problemDescription.size() >= 5 && data.problemDescription.size() <= 4000 &&
+        data.technicianPreference in ['auto', 'ai-recommended', 'specific'] &&
+        data.estimatedPricePkr is number && data.estimatedPricePkr >= 0 && data.estimatedPricePkr <= 10000000 &&
+        data.estimatedDuration is string && data.estimatedDuration.size() >= 1 && data.estimatedDuration.size() <= 100 &&
+        data.paymentMethod in ['cash-after-service', 'online-payment'] &&
+        (!('paymentStatus' in data) || data.paymentStatus in ['unpaid', 'pending']) &&
+        (!('paymentProvider' in data) || data.paymentProvider == 'safepay') &&
+        (!('paymentCurrency' in data) || data.paymentCurrency == 'PKR') &&
+        data.status == 'Pending Confirmation' &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 20 &&
+        data.source in ['catalog', 'service-detail', 'ai-assistant'] &&
+        data.storageMode == 'firestore' &&
+        data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64 &&
+        (!('serviceImageUrl' in data) || (data.serviceImageUrl is string && data.serviceImageUrl.size() <= 360000)) &&
+        (!('problemPhotoDataUrl' in data) || (data.problemPhotoDataUrl is string && data.problemPhotoDataUrl.size() <= 360000)) &&
+        (!('problemPhotoName' in data) || (data.problemPhotoName is string && data.problemPhotoName.size() <= 255)) &&
+        (!('assignedTechnicianId' in data) || (data.assignedTechnicianId is string && data.assignedTechnicianId.size() <= 128)) &&
+        (!('assignedTechnicianName' in data) || (data.assignedTechnicianName is string && data.assignedTechnicianName.size() <= 150)) &&
+        (!('assignedTechnicianSpecialization' in data) || (data.assignedTechnicianSpecialization is string && data.assignedTechnicianSpecialization.size() <= 200)) &&
+        (!('assignedTechnicianAvatarUrl' in data) || (data.assignedTechnicianAvatarUrl is string && data.assignedTechnicianAvatarUrl.size() <= 360000));
+    }
+
+    function isBookingImmutableUnchanged(data, prev) {
+      return data.id == prev.id &&
+        data.customerId == prev.customerId &&
+        data.createdAt == prev.createdAt;
+    }
+
+    function isValidCustomerBookingCancel(data, prev) {
+      return prev.customerId == request.auth.uid &&
+        prev.status in ['Pending Confirmation', 'Confirmed', 'Assigned', 'Rescheduled'] &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'status',
+          'cancellationReason',
+          'cancelledAt',
+          'statusHistory',
+          'storageMode',
+          'updatedAt'
+        ]) &&
+        data.status == 'Cancelled' &&
+        data.cancellationReason is string &&
+        data.cancellationReason.size() >= 3 &&
+        data.cancellationReason.size() <= 500 &&
+        data.cancelledAt is string && data.cancelledAt.size() >= 10 && data.cancelledAt.size() <= 64 &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 50 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidCustomerBookingReschedule(data, prev) {
+      return prev.customerId == request.auth.uid &&
+        prev.status in ['Pending Confirmation', 'Confirmed', 'Assigned', 'Rescheduled'] &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'bookingDate',
+          'timeSlot',
+          'status',
+          'rescheduleRequest',
+          'statusHistory',
+          'storageMode',
+          'updatedAt'
+        ]) &&
+        data.status == 'Rescheduled' &&
+        data.bookingDate is string && data.bookingDate.size() >= 8 && data.bookingDate.size() <= 32 &&
+        data.timeSlot is string && data.timeSlot.size() >= 3 && data.timeSlot.size() <= 100 &&
+        data.rescheduleRequest is map &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 50 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidTechnicianBookingUpdate(data, prev) {
+      return isAssignedTechnician(prev) &&
+        isTechnician() &&
+        prev.status in ['Confirmed', 'Assigned', 'On The Way', 'In Progress', 'Rescheduled'] &&
+        data.assignedTechnicianId == prev.assignedTechnicianId &&
+        data.diff(prev).affectedKeys().hasOnly([
+          'status',
+          'completedAt',
+          'statusHistory',
+          'storageMode',
+          'updatedAt'
+        ]) &&
+        data.status in ['Confirmed', 'On The Way', 'In Progress', 'Completed'] &&
+        data.storageMode == 'firestore' &&
+        (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() >= 10 && data.completedAt.size() <= 64)) &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 50 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidAdminBookingUpdate(data, prev) {
+      return data.diff(prev).affectedKeys().hasOnly([
+          'status',
+          'cancellationReason',
+          'rejectionReason',
+          'cancelledAt',
+          'completedAt',
+          'assignedTechnicianId',
+          'assignedTechnicianName',
+          'assignedTechnicianSpecialization',
+          'assignedTechnicianAvatarUrl',
+          'assignedTechnicianRating',
+          'assignedTechnicianSkills',
+          'statusHistory',
+          'storageMode',
+          'updatedAt'
+        ]) &&
+        data.status in [
+          'Pending Confirmation',
+          'Confirmed',
+          'Assigned',
+          'On The Way',
+          'In Progress',
+          'Completed',
+          'Cancelled',
+          'Rejected',
+          'Rescheduled'
+        ] &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 50 &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    match /bookings/{bookingId} {
+      allow get: if isSignedIn() && isValidId(bookingId) && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        (isAssignedTechnician(existing()) && isTechnician())
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.assignedTechnicianId == request.auth.uid
+      );
+      allow create: if isSignedIn() && isValidId(bookingId) && isValidBookingCreate(incoming(), bookingId);
+      allow update: if isSignedIn() && isValidId(bookingId) &&
+        isBookingImmutableUnchanged(incoming(), existing()) && (
+          (isAdmin() && isValidAdminBookingUpdate(incoming(), existing())) ||
+          isValidCustomerBookingCancel(incoming(), existing()) ||
+          isValidCustomerBookingReschedule(incoming(), existing()) ||
+          isValidTechnicianBookingUpdate(incoming(), existing())
+        );
+      allow delete: if isSignedIn() && isValidId(bookingId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Notifications Collection: /notifications/{notificationId}
+    // Strictly isolated per authenticated recipient & role.
+    // -------------------------------------------------------------------------
+    function isValidNotificationCreate(data, notificationId) {
+      return data.keys().hasAll([
+          'id',
+          'recipientId',
+          'recipientRole',
+          'type',
+          'title',
+          'message',
+          'targetView',
+          'isRead',
+          'actorId',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'recipientId',
+          'recipientRole',
+          'type',
+          'title',
+          'message',
+          'bookingId',
+          'serviceTitle',
+          'targetView',
+          'isRead',
+          'actorId',
+          'createdAt'
+        ]) &&
+        data.id is string && data.id == notificationId &&
+        data.actorId is string && data.actorId == request.auth.uid &&
+        data.recipientId is string && data.recipientId.size() >= 1 && data.recipientId.size() <= 128 &&
+        data.recipientRole in ['customer', 'technician', 'admin'] &&
+        data.type in [
+          'booking_submitted',
+          'booking_confirmed',
+          'technician_assigned',
+          'booking_status_changed',
+          'booking_completed',
+          'booking_cancelled',
+          'job_assigned'
+        ] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 400 &&
+        data.targetView in ['my-bookings', 'admin-dashboard', 'technician-portal'] &&
+        data.isRead == false &&
+        data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64 &&
+        (!('bookingId' in data) || (data.bookingId is string && data.bookingId.size() <= 128)) &&
+        (!('serviceTitle' in data) || (data.serviceTitle is string && data.serviceTitle.size() <= 120)) &&
+        (
+          isAdmin() ||
+          (data.recipientId == request.auth.uid && data.recipientRole in ['customer', 'technician']) ||
+          (
+            data.recipientRole == 'admin' &&
+            data.recipientId == 'admin' &&
+            ('bookingId' in data) &&
+            exists(/databases/$(database)/documents/bookings/$(data.bookingId)) &&
+            get(/databases/$(database)/documents/bookings/$(data.bookingId)).data.customerId == request.auth.uid
+          ) ||
+          (
+            data.recipientRole == 'customer' &&
+            ('bookingId' in data) &&
+            exists(/databases/$(database)/documents/bookings/$(data.bookingId)) &&
+            ('assignedTechnicianId' in get(/databases/$(database)/documents/bookings/$(data.bookingId)).data) &&
+            get(/databases/$(database)/documents/bookings/$(data.bookingId)).data.assignedTechnicianId == request.auth.uid
+          )
+        );
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && (
+        (existing().recipientRole == 'admin' && isAdmin()) ||
+        (existing().recipientRole != 'admin' && existing().recipientId == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (
+        (resource.data.recipientRole == 'admin' && isAdmin()) ||
+        resource.data.recipientId == request.auth.uid
+      );
+      allow create: if isSignedIn() && isValidId(notificationId) && isValidNotificationCreate(incoming(), notificationId);
+      allow update: if isSignedIn() && isValidId(notificationId) &&
+        (
+          (existing().recipientRole == 'admin' && isAdmin()) ||
+          (existing().recipientRole != 'admin' && existing().recipientId == request.auth.uid)
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt']) &&
+        incoming().isRead == true &&
+        incoming().readAt is string && incoming().readAt.size() <= 64;
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Server-Only System Documents (Admin Bootstrap Lock)
+    // Never readable or writable by client SDKs; accessed strictly via Admin SDK.
+    // -------------------------------------------------------------------------
+    match /system/{docId} {
+      allow read, write: if false;
+    }
+
+    // Server-Only Safepay Webhook Idempotency Records (Admin SDK only)
+    match /payment_events/{eventId} {
+      allow read, write: if false;
+    }
+  }
+}

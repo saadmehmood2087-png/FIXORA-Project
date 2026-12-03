@@ -1,0 +1,6 @@
+{
+  "name": "FIXORA — Smart Home Services Marketplace",
+  "description": "Find. Book. Fix. Trusted professionals for every home repair and maintenance need.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
